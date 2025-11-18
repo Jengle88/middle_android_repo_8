@@ -173,7 +173,12 @@ class BleServerControllerImpl @Inject constructor(
 
                     BluetoothProfile.STATE_DISCONNECTED -> {
                         _connectedDevices.update { devices ->
-                            devices - devices.first { it.address == device?.address }
+                            val disconnectedDevice = devices.find { it.address == device?.address }
+                            if (disconnectedDevice != null) {
+                                devices - disconnectedDevice
+                            } else {
+                                devices
+                            }
                         }
                     }
                 }

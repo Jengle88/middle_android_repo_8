@@ -28,12 +28,16 @@ val ALL_BLE_PERMISSIONS = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
     )
 
 fun Context.checkForConnectPermission(action: () -> Unit) {
-    when {
+    checkForConnectPermission<Unit>(action)
+}
+fun <T> Context.checkForConnectPermission(action: () -> T): T? {
+    return when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && ActivityCompat.checkSelfPermission(
             this,
             Manifest.permission.BLUETOOTH_CONNECT
         ) == PackageManager.PERMISSION_GRANTED -> action.invoke()
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> action.invoke()
+        else -> null
     }
 }
 
