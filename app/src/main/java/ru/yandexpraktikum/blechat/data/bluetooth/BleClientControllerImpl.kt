@@ -2,6 +2,9 @@ package ru.yandexpraktikum.blechat.data.bluetooth
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.content.Context
@@ -16,15 +19,23 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import ru.yandexpraktikum.blechat.R
 import ru.yandexpraktikum.blechat.domain.bluetooth.BleClientController
 import ru.yandexpraktikum.blechat.domain.model.ScannedBluetoothDevice
+import ru.yandexpraktikum.blechat.presentation.notifications.NotificationsHelper
 import ru.yandexpraktikum.blechat.utils.checkForConnectPermission
+import ru.yandexpraktikum.blechat.utils.notifyCharUUID
+import ru.yandexpraktikum.blechat.utils.serviceUUID
+import ru.yandexpraktikum.blechat.utils.writeCharUUID
+import java.nio.charset.Charset
 import javax.inject.Inject
 
 class BleClientControllerImpl @Inject constructor(
     @ApplicationContext private val context: Context,
     private val bluetoothAdapter: BluetoothAdapter?,
     private val locationManager: LocationManager,
+    private val notificationsHelper: NotificationsHelper,
     private val viewModelScope: CoroutineScope,
 ): BleClientController {
 
@@ -40,6 +51,82 @@ class BleClientControllerImpl @Inject constructor(
     override val isLocationEnabled: StateFlow<Boolean>
         get() = _isLocationEnabled.asStateFlow()
 
+    private var connectedGatt: BluetoothGatt? = null
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(
+            gatt: BluetoothGatt?,
+            status: Int,
+            newState: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                when (newState) {
+                    BluetoothGatt.STATE_CONNECTED -> {
+                        context.checkForConnectPermission {
+                            gatt?.discoverServices()
+                        }
+                        _scannedDevices.update {
+                            it.map { device ->
+                                if (device.address == gatt?.device?.address) {
+                                    device.copy(isConnected = true)
+                                } else device
+                            }
+                        }
+                    }
+                    BluetoothGatt.STATE_DISCONNECTED -> {
+                        _scannedDevices.update {
+                            it.map { device ->
+                                if (device.address == gatt?.device?.address) {
+                                    device.copy(isConnected = false)
+                                } else device
+                            }
+                        }
+                        closeConnection()
+                    }
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(
+            gatt: BluetoothGatt?,
+            status: Int
+        ) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                val services = gatt?.getService(serviceUUID)
+                val characteristic = services?.getCharacteristic(notifyCharUUID)
+                if (characteristic != null) {
+                    context.checkForConnectPermission {
+                        gatt.setCharacteristicNotification(characteristic, true)
+                    }
+                }
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt?,
+            characteristic: BluetoothGattCharacteristic?
+        ) {
+            if (characteristic?.uuid == notifyCharUUID) {
+                val messageBytes = characteristic.value
+                val message = messageBytes?.toString(Charset.defaultCharset()) ?: ""
+
+                notificationsHelper.notifyOnMessageReceived(
+                    title = context.getString(R.string.new_message),
+                    message = message
+                )
+
+                val deviceAddress = gatt?.device?.address ?: ""
+                viewModelScope.launch {
+                    _scannedDevices.update { devices ->
+                        devices.map { device ->
+                            if (device.address == deviceAddress) {
+                                device.addRemoteMessage(message, deviceAddress)
+                            } else device
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     init {
         updateBluetoothState()
@@ -146,15 +233,41 @@ class BleClientControllerImpl @Inject constructor(
     }
 
     override fun connectToDevice(device: ScannedBluetoothDevice): Boolean {
-        TODO()
+        bluetoothAdapter?.getRemoteDevice(device.address)?.let { bluetoothDevice ->
+            context.checkForConnectPermission {
+                connectedGatt = bluetoothDevice.connectGatt(context, false, gattCallback)
+            }
+        }
+        return connectedGatt != null
     }
 
     override suspend fun sendMessage(message: String, deviceAddress: String): Boolean {
-        TODO()
+        val gatt = connectedGatt ?: return false
+        val service = gatt.getService(serviceUUID) ?: return false
+        val characteristic = service.getCharacteristic(writeCharUUID) ?: return false
+        characteristic.value = message.toByteArray(Charset.defaultCharset())
+        val writeResult = context.checkForConnectPermission<Boolean> {
+            gatt.writeCharacteristic(characteristic)
+        } ?: return false
+
+        if (writeResult) {
+            _scannedDevices.update { devices ->
+                devices.map { device ->
+                    if (device.address == deviceAddress) {
+                        device.addLocalMessage(message, gatt.device.address)
+                    } else device
+                }
+            }
+        }
+
+        return writeResult
     }
 
     override fun closeConnection() {
-        TODO()
+        context.checkForConnectPermission {
+            connectedGatt?.close()
+        }
+        connectedGatt = null
     }
 
     override fun release() {
